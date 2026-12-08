@@ -22,15 +22,18 @@
             <i class="fa-solid fa-server"></i>
             <span>SSHMC</span>
         </div>
-        <button type="button" class="mobile-nav-toggle" @click="toggleMobileNav()" aria-label="Toggle navigation">
+        <button type="button" class="mobile-nav-toggle" x-ref="mobileNavToggle" @click="toggleMobileNav()" @keydown.escape.prevent="closeMobileNav()" aria-label="Toggle navigation" aria-controls="main-sidebar" aria-expanded="false" :aria-expanded="(isMobile && mobileNavOpen).toString()">
             <i class="fa-solid" :class="mobileNavOpen ? 'fa-xmark' : 'fa-bars'"></i>
         </button>
     </header>
-    <div class="sidebar-drawer-backdrop" x-show="mobileNavOpen" @click="mobileNavOpen = false" x-cloak></div>
+    <div class="sidebar-drawer-backdrop" x-show="mobileNavOpen" @click="closeMobileNav()" x-cloak></div>
 
     <div class="dashboard-layout">
         <!-- SIDEBAR -->
-        <aside class="sidebar" :class="{ 'sidebar-collapsed': sidebarCollapsed, 'mobile-open': mobileNavOpen }">
+        <aside id="main-sidebar" x-ref="sidebar" class="sidebar" inert aria-hidden="true"
+               :inert="isMobile && !mobileNavOpen" :aria-hidden="isMobile && !mobileNavOpen ? 'true' : null"
+               @keydown.escape.prevent.stop="closeMobileNav()"
+               :class="{ 'sidebar-collapsed': sidebarCollapsed, 'mobile-open': mobileNavOpen }">
             <div class="sidebar-header" @click="sidebarCollapsed && toggleSidebar()" @keydown.enter.space="sidebarCollapsed && toggleSidebar()" tabindex="0" role="button" :aria-label="sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'">
                 <div class="sidebar-brand" x-show="!sidebarCollapsed">
                     <i class="fa-solid fa-server"></i>

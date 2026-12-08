@@ -22,6 +22,11 @@ async def cancel_start_profile(profile_id: str):
     state = await runtime.cancel_startup(profile_id)
     if state is None:
         raise HTTPException(status_code=409, detail="This profile is not starting.")
+    if state.status != ProfileStatus.STOPPED or state.pid is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Startup cancellation could not confirm process exit. Refresh the dashboard and use Stop to retry.",
+        )
     return {"status": state.status.value, "state": state}
 
 

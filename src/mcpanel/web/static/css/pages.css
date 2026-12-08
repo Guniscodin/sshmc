@@ -49,9 +49,20 @@
 }
 
 .profile-card-title-group {
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 4px;
+}
+
+.profile-card-tags .source-badge {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.profile-card-header > :last-child {
+    flex-shrink: 0;
 }
 
 .profile-card-name {

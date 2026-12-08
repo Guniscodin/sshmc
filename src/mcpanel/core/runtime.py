@@ -5,6 +5,7 @@ import shutil
 import signal
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from mcpanel.models import Profile, RuntimeState, ProfileStatus
 from mcpanel.config import PROFILES_DIR
@@ -31,25 +32,45 @@ def drain_startup_events() -> list[dict[str, str]]:
     return events
 
 
-def _record_startup_event(profile: Profile, message: str) -> None:
-    _startup_events.append({"profile_id": profile.id, "profile_name": profile.name, "message": message})
+def _record_startup_event(
+    profile: Profile, message: str, *,
+    severity: Literal["error", "warning", "info"] = "error",
+    phase: str = "startup",
+) -> None:
+    _startup_events.append({
+        "profile_id": profile.id, "profile_name": profile.name, "message": message,
+        "severity": severity, "phase": phase,
+    })
     del _startup_events[:-50]
 
 
 def record_startup_warning(profile: Profile, message: str) -> None:
-    _record_startup_event(profile, message)
+    _record_startup_event(profile, message, severity="warning", phase="preflight")
+
+
+def _startup_exit_message(phase: str, disk_exhausted: bool) -> str:
+    if disk_exhausted:
+        context = "world preparation" if phase == "world_preparation" else "startup"
+        return (
+            f"Minecraft ran out of disk space during {context}. "
+            "Free disk space on the server host, then retry Start. "
+            "Open this profile's console for details."
+        )
+    if phase == "world_preparation":
+        return "Minecraft exited during world preparation before becoming ready. Open this profile's console for the startup error."
+    return "Minecraft exited before becoming ready. Check the server console for the startup error."
 
 
 async def _terminate_starting_process(pid: int, create_time: float) -> bool:
     """Stop the whole detached launch group, including run.sh's Java child."""
-    if not process.is_process_alive(pid, create_time) and not process.process_group_alive(pid):
+    if not process.is_server_alive(pid, create_time):
         return True
     process.send_signal(pid, create_time, signal.SIGTERM)
     exited = await asyncio.to_thread(process.wait_for_group_exit, pid, 8)
     if not exited:
         process.send_signal(pid, create_time, signal.SIGKILL)
         exited = await asyncio.to_thread(process.wait_for_group_exit, pid, 5)
-    return exited
+    return exited or not process.is_server_alive(pid, create_time)
 
 
 async def shutdown_starting_servers() -> None:
@@ -207,6 +228,14 @@ async def _watch_startup(
     log_position = start_offset
     log_identity = start_identity
     recent_output = ""
+    scan_overlap = ""
+    startup_phase = "startup"
+    disk_exhausted = False
+    disk_marker = "No space left on device"
+    preparation_markers = ("Preparing level", "Preparing spawn area")
+    overlap_size = max(len(marker) for marker in (
+        *_DEPENDENCY_FAILURE_MARKERS, "Done (", disk_marker, *preparation_markers,
+    )) - 1
     try:
         while asyncio.get_running_loop().time() < deadline:
             read_full_chunk = False
@@ -216,6 +245,7 @@ async def _watch_startup(
                     current_identity = (current_stat.st_dev, current_stat.st_ino)
                     if (log_identity is not None and current_identity != log_identity) or current_stat.st_size < log_position:
                         log_position = 0
+                        scan_overlap = ""
                     log_identity = current_identity
                 except OSError:
                     pass
@@ -227,27 +257,43 @@ async def _watch_startup(
                     log_position += len(new_bytes)
                 if new_bytes:
                     read_full_chunk = len(new_bytes) == 256 * 1024
-                    recent_output = (recent_output + new_bytes.decode("utf-8", errors="replace"))[-8000:]
-                    dependency_error = next((marker for marker in _DEPENDENCY_FAILURE_MARKERS if marker.lower() in recent_output.lower()), None)
+                    new_output = new_bytes.decode("utf-8", errors="replace")
+                    # Scan the entire bounded read before trimming diagnostics.
+                    # Retain only enough overlap to complete a split marker.
+                    # Any complete failure/readiness marker returns immediately,
+                    # so this overlap cannot replay a previously handled marker.
+                    scan_output = scan_overlap + new_output
+                    scan_overlap = scan_output[-overlap_size:]
+                    recent_output = (recent_output + new_output)[-8000:]
+                    scan_lower = scan_output.lower()
+                    if any(marker.lower() in scan_lower for marker in preparation_markers):
+                        startup_phase = "world_preparation"
+                    if re.search(r"\bNo space left on device\b", scan_output, re.IGNORECASE):
+                        disk_exhausted = True
+                    dependency_error = next((marker for marker in _DEPENDENCY_FAILURE_MARKERS if marker.lower() in scan_lower), None)
                     if dependency_error:
                         excerpt = recent_output[-1500:].strip()
-                        await _terminate_starting_process(pid, create_time)
+                        stopped = await _terminate_starting_process(pid, create_time)
                         state.status = ProfileStatus.CRASHED
-                        state.pid = None
-                        state.pid_create_time = None
+                        if stopped:
+                            state.pid = None
+                            state.pid_create_time = None
                         db.update_runtime_state(state)
-                        preparing = "Preparing level" in recent_output or "Preparing spawn area" in recent_output
+                        preparing = startup_phase == "world_preparation"
                         missing_match = re.search(r"requires any version of ([\w.-]+), which is missing", recent_output, re.IGNORECASE)
                         missing = f" Required dependency '{missing_match.group(1)}' was not found." if missing_match else " A required mod dependency was not found."
                         message = (
-                            "Minecraft stopped during mod dependency resolution."
+                            ("Minecraft stopped during mod dependency resolution." if stopped
+                             else "Minecraft failed during mod dependency resolution.")
                             + missing
                             + (" Startup ended before world creation." if not preparing else "")
                         )
-                        _record_startup_event(profile, message)
+                        if not stopped:
+                            message += " Process exit could not be confirmed. Use Stop to retry."
+                        _record_startup_event(profile, message, phase="dependency_resolution")
                         logger.error("Startup dependency failure for %s: %s\n%s", profile.name, message, excerpt)
                         return
-                    if "Done (" in recent_output:
+                    if "Done (" in scan_output:
                         state.status = ProfileStatus.RUNNING
                         db.update_runtime_state(state)
                         return
@@ -256,27 +302,42 @@ async def _watch_startup(
                 # group, nothing is watching the console, rotation or shutdown
                 # hooks — killing the orphan avoids a server that holds the game
                 # port while the panel is convinced it is stopped.
-                if process.process_group_alive(pid):
+                stopped = True
+                if process.is_server_alive(pid, create_time):
                     logger.error("Log relay PID %d died but its process group survived; terminating the orphaned group.", pid)
                     process.send_signal(pid, create_time, signal.SIGKILL)
-                    await asyncio.to_thread(process.wait_for_group_exit, pid, 5)
+                    stopped = await asyncio.to_thread(process.wait_for_group_exit, pid, 5)
+                    stopped = stopped or not process.is_server_alive(pid, create_time)
                 state.status = ProfileStatus.CRASHED
-                state.pid = None
-                state.pid_create_time = None
+                if stopped:
+                    state.pid = None
+                    state.pid_create_time = None
                 db.update_runtime_state(state)
                 tail = recent_output[-1200:].strip()
-                message = "Minecraft exited before becoming ready. Check the server console for the startup error."
-                _record_startup_event(profile, message)
+                message = _startup_exit_message(startup_phase, disk_exhausted)
+                if not stopped:
+                    message += " Process exit could not be confirmed. Use Stop to retry."
+                _record_startup_event(profile, message, phase=startup_phase)
                 logger.error("Minecraft exited before readiness for %s: %s", profile.name, tail or "No startup log output.")
                 return
             await asyncio.sleep(0 if read_full_chunk else 0.5)
 
-        await _terminate_starting_process(pid, create_time)
+        stopped = await _terminate_starting_process(pid, create_time)
         state.status = ProfileStatus.CRASHED
-        state.pid = None
-        state.pid_create_time = None
+        if stopped:
+            state.pid = None
+            state.pid_create_time = None
         db.update_runtime_state(state)
-        _record_startup_event(profile, "Minecraft did not become ready within five minutes; startup was stopped. Check the server console.")
+        message = (
+            "Minecraft did not become ready within five minutes; startup was stopped. Check the server console."
+            if stopped else
+            "Minecraft did not become ready within five minutes; process exit could not be confirmed. Use Stop to retry."
+        )
+        if disk_exhausted:
+            message = _startup_exit_message(startup_phase, disk_exhausted)
+            if not stopped:
+                message += " Process exit could not be confirmed. Use Stop to retry."
+        _record_startup_event(profile, message, phase=startup_phase)
         logger.error("Minecraft readiness timed out for %s: %s", profile.name, recent_output[-1500:])
     except asyncio.CancelledError:
         if not _panel_shutting_down:
@@ -291,20 +352,22 @@ async def _watch_startup(
 
 async def cancel_startup(profile_id: str) -> RuntimeState | None:
     state = db.get_runtime_state(profile_id)
+    if state and state.status == ProfileStatus.STOPPED and state.pid is None and state.pid_create_time is None:
+        return state
     if not state or state.status != ProfileStatus.STARTING:
         return None
     task = _startup_tasks.get(profile_id)
     if task:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    else:
-        if state.pid and state.pid_create_time:
-            stopped = await _terminate_starting_process(state.pid, state.pid_create_time)
-            state.status = ProfileStatus.STOPPED if stopped else ProfileStatus.CRASHED
-            if stopped:
-                state.pid = None
-                state.pid_create_time = None
-            db.update_runtime_state(state)
+        state = db.get_runtime_state(profile_id) or state
+    if state.status == ProfileStatus.STARTING and state.pid and state.pid_create_time:
+        stopped = await _terminate_starting_process(state.pid, state.pid_create_time)
+        state.status = ProfileStatus.STOPPED if stopped else ProfileStatus.CRASHED
+        if stopped:
+            state.pid = None
+            state.pid_create_time = None
+        db.update_runtime_state(state)
     return db.get_runtime_state(profile_id)
 
 

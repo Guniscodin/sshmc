@@ -54,10 +54,10 @@
             // 1. Process startup/preflight events from runtime
             if (Array.isArray(data.events) && data.events.length > 0) {
                 for (const item of data.events) {
-                    const isFail = item.message && item.message.toLowerCase().includes('fail');
+                    const severity = ['error', 'warning', 'info'].includes(item.severity) ? item.severity : 'error';
                     window.sshmc.emit('toast', {
                         message: `${item.profile_name}: ${item.message}`,
-                        type: isFail ? 'error' : 'info'
+                        type: severity
                     });
                 }
                 // Status changed due to event: refresh lists

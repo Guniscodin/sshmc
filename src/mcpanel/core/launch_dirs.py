@@ -555,29 +555,112 @@ def _add_files_to_launch_dir(
     if current_bytes - replaced_bytes + incoming_bytes > MAX_MODPACK_EXTRACTED_BYTES:
         raise LaunchDirError("The directory exceeds the configured expanded-size limit.")
 
-    added_count = 0
-    for source, target, existing_target in validated_uploads:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if existing_target is not None and existing_target != target:
-            existing_target.unlink(missing_ok=True)
-        shutil.copyfile(source, target)
-        added_count += 1
-
-    file_count, total_bytes, folders, files = _actual_launch_dir_stats(pack_dir)
-    manifest["file_count"] = file_count
-    manifest["bytes"] = total_bytes
-    manifest["folders"] = folders
-    manifest["files"] = files
-    manifest["updated"] = True
-    manifest["file_count_added"] = added_count
-    if warnings:
-        existing_warnings = manifest.get("warnings") or []
-        manifest["warnings"] = (existing_warnings + warnings)[:250]
-
-    temporary = pack_dir / f".{MANIFEST_NAME}.tmp"
-    temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, pack_dir / MANIFEST_NAME)
+    manifest = _publish_added_files(pack_dir, manifest, validated_uploads, warnings)
     shutil.rmtree(session, ignore_errors=True)
+    return manifest
+
+
+def _publish_added_files(
+    pack_dir: Path,
+    manifest: dict,
+    uploads: list[tuple[Path, Path, Path | None]],
+    warnings: list[str],
+) -> dict:
+    transaction = _root() / f".adding-{uuid4().hex}"
+    staged = transaction / "staged"
+    originals = transaction / "originals"
+    staged.mkdir(parents=True)
+    originals.mkdir()
+    staged_manifest = transaction / "manifest.json"
+    original_manifest = transaction / "original-manifest.json"
+    try:
+        for index, (source, _, existing) in enumerate(uploads):
+            incoming = staged / str(index)
+            shutil.copyfile(source, incoming)
+            if source.suffix.lower() == ".jar" and not zipfile.is_zipfile(incoming):
+                raise LaunchDirError(f"Uploaded JAR changed during staging: {source.name}")
+            if existing is not None:
+                shutil.copymode(existing, incoming)
+                shutil.copy2(existing, originals / str(index))
+        shutil.copy2(pack_dir / MANIFEST_NAME, original_manifest)
+        # Enforce the limit against the actual staged bytes as well.
+        _, current_bytes, _, _ = _actual_launch_dir_stats(pack_dir)
+        replaced_bytes = sum(existing.stat().st_size for _, _, existing in uploads if existing is not None)
+        incoming_bytes = sum((staged / str(index)).stat().st_size for index in range(len(uploads)))
+        if current_bytes - replaced_bytes + incoming_bytes > MAX_MODPACK_EXTRACTED_BYTES:
+            raise LaunchDirError("The directory exceeds the configured expanded-size limit.")
+        recovery_plan = {
+            "directory": pack_dir.name,
+            "files": [
+                {
+                    "target": str(target.relative_to(pack_dir)),
+                    "original": str(existing.relative_to(pack_dir)) if existing is not None else None,
+                    "backup": f"originals/{index}" if existing is not None else None,
+                }
+                for index, (_, target, existing) in enumerate(uploads)
+            ],
+        }
+        (transaction / "journal.json").write_text(json.dumps(recovery_plan, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        shutil.rmtree(transaction, ignore_errors=True)
+        raise
+
+    touched: list[tuple[Path, Path | None, Path]] = []
+    created_directories: list[Path] = []
+    try:
+        for index, (_, target, existing) in enumerate(uploads):
+            missing_parents = []
+            parent = target.parent
+            while parent != pack_dir and not parent.exists():
+                missing_parents.append(parent)
+                parent = parent.parent
+            for parent in reversed(missing_parents):
+                parent.mkdir()
+                created_directories.append(parent)
+            # Journal before publishing so an unsuccessful replacement can
+            # also be restored from its saved original.
+            touched.append((target, existing, originals / str(index)))
+            os.replace(staged / str(index), target)
+            if existing is not None and existing != target:
+                existing.unlink()
+
+        file_count, total_bytes, folders, files = _actual_launch_dir_stats(pack_dir)
+        manifest.update({
+            "file_count": file_count, "bytes": total_bytes,
+            "folders": folders, "files": files,
+            "updated": True, "file_count_added": len(uploads),
+        })
+        if warnings:
+            manifest["warnings"] = ((manifest.get("warnings") or []) + warnings)[:250]
+        staged_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(staged_manifest, pack_dir / MANIFEST_NAME)
+    except Exception as publish_error:
+        rollback_errors = []
+        for target, existing, backup in reversed(touched):
+            try:
+                if existing is None or existing != target:
+                    target.unlink(missing_ok=True)
+                if existing is not None:
+                    os.replace(backup, existing)
+            except OSError as exc:
+                rollback_errors.append(str(exc))
+        try:
+            os.replace(original_manifest, pack_dir / MANIFEST_NAME)
+        except OSError as exc:
+            rollback_errors.append(str(exc))
+        for parent in reversed(created_directories):
+            try:
+                parent.rmdir()
+            except OSError as exc:
+                rollback_errors.append(str(exc))
+        if rollback_errors:
+            raise LaunchDirError(
+                f"Could not finish adding files or fully roll back. Recovery files are kept at {transaction}. "
+                + "; ".join(rollback_errors)
+            ) from publish_error
+        shutil.rmtree(transaction, ignore_errors=True)
+        raise
+    shutil.rmtree(transaction, ignore_errors=True)
     return manifest
 
 

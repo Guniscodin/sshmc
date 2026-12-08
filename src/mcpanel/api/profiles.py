@@ -668,7 +668,8 @@ async def update_existing_profile(
         # An empty optional form value arrives as None, so the raw form is the
         # only way to tell "field omitted" (keep the assignment) from
         # "field cleared" (detach the directory).
-        launch_provided = "launch_dir" in await request.form()
+        form = await request.form()
+        launch_provided = "launch_dir" in form
         clean_git_url = git_url.strip() if git_url and git_url.strip() else None
         parsed_mod_downloads = _parse_mod_downloads(mod_downloads)
         existing_downloads = [item.model_dump(exclude_none=True) for item in existing.mod_downloads]
@@ -731,7 +732,7 @@ async def update_existing_profile(
             mc_version=mc_version,
             loader_version=loader_version,
             git_url=effective_git_url,
-            description=(description or "").strip(),
+            description=(description or "").strip() if "description" in form else existing.description,
             modpack_name=effective_pack,
             launch_dir=effective_launch,
             mod_downloads=effective_download_models,

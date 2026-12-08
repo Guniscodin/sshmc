@@ -84,6 +84,9 @@ async def resolve_required_dependencies(provider, root_version, mc_version, load
                     (item.get("hashes", {}).get("sha1") or "").lower()
                     for item in child.get("files", [])
                 } - {""}
+                # A local JAR satisfies only this release, not its dependencies.
+                # Finish traversal before marking it visited so cycles remain detectable.
+                await visit(child, depth + 1)
                 if hashes & local_hashes:
                     visited.add(key)
                     if resolved_project:
@@ -91,12 +94,13 @@ async def resolve_required_dependencies(provider, root_version, mc_version, load
                     skipped.append({"project_id": resolved_project, "version_id": resolved_version,
                                     "reason": "local file present"})
                     continue
-                await visit(child, depth + 1)
                 if resolved_project:
                     try:
                         project = await provider.project(resolved_project)
                     except httpx.HTTPError:
                         project = {"id": resolved_project, "title": child.get("name") or resolved_project}
+                    if project.get("server_side") == "unsupported":
+                        raise ValueError(f"Dependency {resolved_project} does not support servers.")
                     child["_project_title"] = project.get("title")
                     child["_project_icon"] = project.get("icon_url")
                     projects.append(project)

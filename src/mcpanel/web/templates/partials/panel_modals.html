@@ -53,8 +53,11 @@
     </div>
 
     <!-- NEW PROFILE MODAL -->
-    <div x-show="newProfileModalOpen" class="modal-backdrop" x-cloak @keydown.escape.window="closeNewProfileModal()" @click.self="closeNewProfileModal()">
-        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="new-profile-title" x-data="formApp()">
+    <dialog x-ref="newProfileDialog" class="modal-backdrop new-profile-dialog" x-cloak
+            aria-labelledby="new-profile-title" aria-modal="true" tabindex="-1"
+            @keydown.tab="trapNewProfileFocus($event)"
+            @cancel.prevent="closeNewProfileModal()" @click.self="closeNewProfileModal()">
+        <div class="modal-dialog" x-data="formApp()">
             <div class="modal-header">
                 <h3 id="new-profile-title" class="flex-items-center">
                     <i class="fa-solid fa-plus text-primary-color"></i> Create New Profile
@@ -118,7 +121,7 @@
                 </div>
             </form>
         </div>
-    </div>
+    </dialog>
 
     <!-- MOD DOWNLOAD PROMPT MODAL -->
     <div x-show="modDownloadPromptOpen" class="modal-backdrop" x-cloak role="presentation">

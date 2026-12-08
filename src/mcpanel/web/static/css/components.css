@@ -779,6 +779,18 @@ input[type="radio"] {
     animation: slideUp var(--transition-base);
 }
 
+.new-profile-dialog {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    margin: 0;
+    border: 0;
+    color: inherit;
+}
+.new-profile-dialog:not([open]) { display: none; }
+.new-profile-dialog::backdrop { background: transparent; }
+
 .modal-header {
     display: flex;
     align-items: center;
@@ -899,6 +911,12 @@ input[type="radio"] {
     pointer-events: none;
     max-width: 420px;
     width: calc(100vw - 32px);
+}
+
+@media (max-width: 768px) {
+    .toast-container {
+        top: calc(56px + var(--space-4));
+    }
 }
 
 .toast-item {

@@ -137,6 +137,12 @@ def _group_matches_spawn(pgid: int, expected_create_time: float) -> bool:
     fall back to the previous behaviour.
     """
     try:
+        # A living leader with a different creation time proves the PGID was reused.
+        if psutil.Process(pgid).create_time() != expected_create_time:
+            return False
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
+    try:
         members = list(psutil.process_iter(["pid", "name", "cmdline", "create_time"]))
     except Exception:
         return True

@@ -11,7 +11,11 @@ function panelApp() {
         maxLogs: 1000,
 
         newProfileModalOpen: false,
+        newProfileTrigger: null,
         mobileNavOpen: false,
+        isMobile: window.matchMedia('(max-width: 768px)').matches,
+        drawerMedia: null,
+        drawerResize: null,
 
         preflightModalOpen: false,
         preflightFailure: null,
@@ -51,6 +55,18 @@ function panelApp() {
         backupTimer: null,
 
         init() {
+            if (!this.drawerMedia) {
+                this.drawerMedia = window.matchMedia('(max-width: 768px)');
+                this.drawerResize = event => {
+                    const focusInDrawer = this.$refs.sidebar.contains(document.activeElement);
+                    this.isMobile = event.matches;
+                    this.mobileNavOpen = false;
+                    if (this.isMobile && focusInDrawer) {
+                        this.$nextTick(() => this.$refs.mobileNavToggle.focus());
+                    }
+                };
+                this.drawerMedia.addEventListener('change', this.drawerResize);
+            }
             if (window.sshmc) {
                 window.sshmc.state.activeTab = this.activeTab;
             }
@@ -60,7 +76,7 @@ function panelApp() {
             if (window.sshmc && typeof window.sshmc.on === 'function') {
                 window.sshmc.on('open-preflight-modal', e => this.showPreflightModal(e.detail));
                 window.sshmc.on('mod-download-failure', e => this.showModDownloadFailure(e.detail.detail, e.detail.path));
-                window.sshmc.on('profile-created', () => { this.newProfileModalOpen = false; });
+                window.sshmc.on('profile-created', () => this.closeNewProfileModal());
                 window.sshmc.on('host-memory-update', e => { this.monitoringAvailableBytes = e.detail?.availableBytes ?? null; });
                 window.sshmc.on('counts-updated', e => {
                     if (e.detail) {
@@ -112,7 +128,7 @@ function panelApp() {
                 window.sshmc.state.activeTab = tab;
                 window.sshmc.emit('tab-change', { tab });
             }
-            this.mobileNavOpen = false;
+            this.closeMobileNav();
             if (tab === 'mods') window.dispatchEvent(new Event('sshmc-mods-enter'));
             if (tab === 'players') window.dispatchEvent(new Event('sshmc-players-enter'));
             if (tab === 'storage') window.dispatchEvent(new Event('sshmc-storage-enter'));
@@ -125,7 +141,20 @@ function panelApp() {
         },
 
         toggleMobileNav() {
-            this.mobileNavOpen = !this.mobileNavOpen;
+            if (this.mobileNavOpen) this.closeMobileNav();
+            else this.mobileNavOpen = true;
+        },
+
+        closeMobileNav() {
+            if (!this.isMobile || !this.mobileNavOpen) return;
+            this.mobileNavOpen = false;
+            this.$nextTick(() => this.$refs.mobileNavToggle.focus());
+        },
+
+        destroy() {
+            if (this.drawerMedia) {
+                this.drawerMedia.removeEventListener('change', this.drawerResize);
+            }
         },
 
         showPreflightModal(detail) {
@@ -146,11 +175,42 @@ function panelApp() {
         },
 
         openNewProfileModal() {
+            this.newProfileTrigger = document.activeElement;
             this.newProfileModalOpen = true;
+            this.$refs.newProfileDialog.showModal();
+            this.$nextTick(() => this.$refs.newProfileDialog.querySelector('#create-name').focus());
+        },
+
+        trapNewProfileFocus(event) {
+            const dialog = this.$refs.newProfileDialog;
+            if (event.target.closest('dialog') !== dialog) return;
+            const controls = Array.from(dialog.querySelectorAll('button, input, select, textarea, a[href], [tabindex]'))
+                .filter(element => !element.disabled && element.tabIndex >= 0 && element.getClientRects().length);
+            const first = controls[0];
+            const last = controls[controls.length - 1];
+            if (!first) {
+                event.preventDefault();
+                dialog.focus();
+            } else if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first.focus();
+            }
         },
 
         closeNewProfileModal() {
+            if (!this.$refs.newProfileDialog.open) return;
             this.newProfileModalOpen = false;
+            this.$refs.newProfileDialog.close();
+            this.$nextTick(() => {
+                const trigger = this.newProfileTrigger;
+                if (trigger?.isConnected && trigger.getClientRects().length && !trigger.closest('[inert]')) {
+                    trigger.focus();
+                }
+                this.newProfileTrigger = null;
+            });
         },
 
         async deleteBackup(profileId, filename) {
@@ -241,6 +301,7 @@ function panelApp() {
             try {
                 const response = await fetch(`/api/lifecycle/${encodeURIComponent(profileId)}/cancel-start`, { method: 'POST' });
                 if (response.status === 401) { window.location.assign('/login'); return; }
+                if (!response.ok) throw new Error(await responseMessage(response, 'Could not cancel startup.'));
                 this.modDownloadPromptOpen = false;
                 this.modDownloadWorkflow = false;
                 this.skippedModIndexes = [];
